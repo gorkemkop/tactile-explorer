@@ -5,3 +5,5 @@ imgui.ini
 logs/*.rrd
 logs/*.pt
 logs/touch_force.csv
+rl/runs/
+rl/checkpoints/*_last.pt

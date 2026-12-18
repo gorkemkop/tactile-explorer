@@ -20,7 +20,8 @@ from isaaclab.app import add_launcher_args, launch_simulation
 
 parser = argparse.ArgumentParser(description="Tactile exploration: serpentine vs greedy.")
 parser.add_argument("--physics", default="newton_mjwarp", choices=["isaacsim_physx", "newton_mjwarp"])
-parser.add_argument("--strategy", default="greedy", choices=["serpentine", "greedy"])
+parser.add_argument("--strategy", default="greedy", choices=["serpentine", "greedy", "rl"])
+parser.add_argument("--policy", default="rl/checkpoints/ppo_v1_best.pt", help="RL checkpoint (--strategy rl).")
 parser.add_argument("--search", default="spread", choices=["spread", "nearest"],
                     help="Greedy before the first hit: spread out (farthest point) or nearest cell (old).")
 parser.add_argument("--budget", type=int, default=36, help="Number of pokes.")
@@ -55,7 +56,7 @@ from strategies import EDGE_PAD, OBJ_HEIGHT, BoxEstimate, HeightGP, MultiBoxEsti
 MAP_LO, MAP_HI, VOXEL = (0.60, -0.10, TABLE_TOP_Z), (1.00, 0.30, TABLE_TOP_Z + 0.16), 0.01
 AREA_LO, AREA_HI = (0.68, -0.02), (0.92, 0.22)  # where pokes may go (same for both strategies)
 SERP_LO, SERP_HI = (0.70, 0.0), (0.90, 0.20)
-if args_cli.cubes:  # several objects need more room: 40 x 40 cm
+if args_cli.cubes or args_cli.strategy == "rl":  # several objects need more room: 40 x 40 cm (RL was trained on it)
     MAP_LO, MAP_HI = (0.56, -0.19, TABLE_TOP_Z), (1.04, 0.29, TABLE_TOP_Z + 0.16)
     AREA_LO, AREA_HI = (0.60, -0.15), (1.00, 0.25)
     SERP_LO, SERP_HI = (0.62, -0.13), (0.98, 0.23)
@@ -101,6 +102,18 @@ def main():
         gp = HeightGP(AREA_LO, AREA_HI, cell=0.01, device=dev)  # smooth height guess: decides where to poke
         # sharp box fit: the reported shape (one box per object when there are several)
         box = MultiBoxEstimate(PROBE_RADIUS) if args_cli.cubes else BoxEstimate(PROBE_RADIUS)
+        if args_cli.strategy == "rl":
+            # The trained policy sees the same belief image as in training (rl/touch_env.py), built from
+            # the real contacts of this run.
+            from pathlib import Path as _P
+
+            from rl.policy import ActorCritic
+            from rl.touch_env import TouchEnv
+            rl_env = TouchEnv(1, 60, dev)
+            rl_net = ActorCritic().to(dev)
+            rl_net.load_state_dict(torch.load(_P(__file__).parent / args_cli.policy, map_location=dev))
+            rl_net.eval()
+            rl_env.reset_all()
         # Ground truth, for scoring only: footprint of all cubes on the GP grid.
         truth = torch.zeros(len(gp.cells), dtype=torch.bool, device=dev)
         for cx, cy in cubes_xy:
@@ -116,7 +129,15 @@ def main():
         rows, wall0, t0 = [], time.time(), bot.steps
         contacts = []
         for k in range(budget):
-            x, y = plan[k] if args_cli.strategy == "serpentine" else gp.next_poke(here_xy, spread=args_cli.search == "spread")[0]
+            if args_cli.strategy == "serpentine":
+                x, y = plan[k]
+            elif args_cli.strategy == "rl":
+                with torch.no_grad():
+                    dist, _ = rl_net(rl_env.obs(), rl_env.action_mask())
+                cell = int(dist.probs.argmax(-1))
+                x, y = rl_env.cells[cell].tolist()
+            else:
+                x, y = gp.next_poke(here_xy, spread=args_cli.search == "spread")[0]
             if rr is not None:
                 rr.log("explore/next_poke", rr.Points3D([[x, y, HOVER_Z]], radii=0.008, colors=[[255, 79, 0]]))
 
@@ -141,6 +162,12 @@ def main():
             edge = edge_direction(normal) if height > OBJ_HEIGHT else None
             box.add(px, py, height, normal if args_cli.use_edges else None)
             gp.add(px, py, height)  # the GP learns from where the contact really was
+            if args_cli.strategy == "rl":  # tell the policy what this poke felt
+                rl_env.pts[0, k] = torch.tensor((px, py), device=dev)
+                rl_env.hit[0, k] = height > OBJ_HEIGHT
+                rl_env.used[0, k] = True
+                rl_env.visited[0, cell] = True
+                rl_env.t[0] = k + 1
             if edge is not None and args_cli.use_edges:
                 # A tilted force says "the edge is right here, facing this way": tell the GP with one
                 # sample just inside (object height) and one just outside (table).
