@@ -7,6 +7,11 @@ Built in Isaac Lab 3.0 with the Newton (MuJoCo-Warp) physics backend.
 It follows on from my thesis, which used a blind serpentine sweep. The question here is how much
 smarter touch planning helps.
 
+![Greedy vs RL on the arm, same three-cube table](docs/greedy_vs_rl_m1.gif)
+
+*Same table, 60 touches each, replayed from the arm-sim logs. Greedy never finds the top-left cube
+(IoU 0.44); the RL policy finds all three (IoU 0.69).*
+
 ## Strategies
 
 | Strategy | Idea |
@@ -81,6 +86,7 @@ wrist force exceeds 1.5 N (debounced). Contact points are accurate to about 0.2 
 | `strategies.py` | Serpentine, GP greedy, box and multi-box shape estimates |
 | `explore.py` | Main experiment (one run) |
 | `bench.sh`, `bench_plot.py` | Benchmark over cube positions and plot |
+| `make_gif.py` | Greedy vs RL replay GIF from the logs (`python make_gif.py m1`) |
 | `rl/touch_env.py` | Batched GPU touch env (contact model, 1-3 random cubes) |
 | `rl/policy.py`, `rl/train.py` | Fully-convolutional actor-critic, PPO |
 | `rl/evaluate.py` | Random / greedy / RL on the same tables |
