@@ -51,7 +51,18 @@ Arm sim, same 3-cube table (`--cubes 0.67 -0.08 0.92 -0.04 0.82 0.17`):
 | Greedy | 2 of 3 (11, 46) | 0.60 |
 | **RL** | **3 of 3 (8, 13, 33)** | **0.76** |
 
-The fast env reproduces the arm sim: greedy scores 0.59 vs 0.60 with 3 cubes, and RL 0.76 in both.
+Arm sim, 5 multi-cube tables (`./bench.sh m greedy rl`, headless, 60 pokes each):
+
+| Method | Cubes touched | IoU @30 | IoU @60 |
+|---|---|---|---|
+| Greedy | 10 of 14 (never the 3rd cube) | 0.31 | 0.52 |
+| **RL** | **14 of 14** | **0.47** | **0.67** |
+
+RL wins on every table (0.70/0.69/0.60/0.71/0.67 vs 0.57/0.44/0.39/0.59/0.60).
+The same table can score differently between runs (0.76 live vs 0.70 headless) because small contact
+differences change which cells the policy picks next.
+Known limit: the hit grouping sometimes splits one cube into two "objects" (6 cm link distance),
+which costs some IoU.
 
 **Training:** 256 parallel tables, 300 PPO iterations, about 50 min on a laptop RTX 3060 (6 GB).
 Reward = IoU gain per poke, so an episode's return equals its final shape accuracy.
