@@ -1,0 +1,7 @@
+__pycache__/
+*.pyc
+imgui.ini
+# large / regenerable run outputs
+logs/*.rrd
+logs/*.pt
+logs/touch_force.csv

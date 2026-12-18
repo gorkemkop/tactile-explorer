@@ -1,0 +1,191 @@
+"""Lesson 5: blind sweep vs active touch. Same robot, same budget of pokes, two ways to choose them.
+
+    --strategy serpentine : row-by-row grid, 4 cm apart (the thesis baseline)
+    --strategy greedy     : poke where a GP height map is least sure about "object or table" (strategies.py)
+
+Every poke feeds the same two models: the 3D voxel belief map (belief_map.py, for the picture) and
+the GP height map (strategies.py, decides where to poke) and a box fit (BoxEstimate, the reported shape;
+edge contacts, detected from a tilted force, pin its sides). Score = IoU between the fitted box and the
+cube's true footprint (iou_gp in the CSV keeps the old, smooth GP shape for comparison). Results go to logs/explore_<strategy>.csv.
+
+Run with the Rerun desktop window (opens by itself):
+    ~/isaac_ws/env_isaaclab/bin/python ~/isaac_ws/tactile_explorer/explore.py --strategy greedy --visualizer rerun
+Headless benchmark:
+    ~/isaac_ws/env_isaaclab/bin/python ~/isaac_ws/tactile_explorer/explore.py --strategy serpentine --visualizer none
+"""
+
+import argparse
+
+from isaaclab.app import add_launcher_args, launch_simulation
+
+parser = argparse.ArgumentParser(description="Tactile exploration: serpentine vs greedy.")
+parser.add_argument("--physics", default="newton_mjwarp", choices=["isaacsim_physx", "newton_mjwarp"])
+parser.add_argument("--strategy", default="greedy", choices=["serpentine", "greedy"])
+parser.add_argument("--search", default="spread", choices=["spread", "nearest"],
+                    help="Greedy before the first hit: spread out (farthest point) or nearest cell (old).")
+parser.add_argument("--budget", type=int, default=36, help="Number of pokes.")
+parser.add_argument("--cube_xy", type=float, nargs=2, default=None, help="Move the cube (x y) for benchmarks.")
+parser.add_argument("--cubes", type=float, nargs="+", default=None,
+                    help="Several cubes: x1 y1 x2 y2 ... Uses the large 40 cm poke area and one box per object.")
+parser.add_argument("--tag", default="", help="Suffix for the result CSV, e.g. a run number.")
+parser.add_argument("--use_edges", action="store_true",
+                    help="Let tilted-force edge contacts pin the box sides (off: too noisy so far, see strategies.py).")
+parser.add_argument("--keep_open", action="store_true", help="Keep the sim running at the end.")
+parser.add_argument("--no_window", action="store_true", help="With Rerun: don't open the desktop window.")
+add_launcher_args(parser)
+parser.set_defaults(visualizer=["newton_gl"])
+args_cli = parser.parse_args()
+
+import csv
+import sys
+import time
+
+import torch
+
+import isaaclab.sim as sim_utils
+from isaaclab.physics import PhysicsCfg
+from isaaclab.utils import instantiate, replace
+
+from belief_map import BeliefMap
+from probe_robot import LOG_DIR, MOVE_SPEED, PROBE_SPEED, SAFE_Z, Robot, open_rerun_window, register_live_plots, \
+    rerun_cfgs
+from scene_cfg import CUBE_POS, CUBE_SIZE, PROBE_RADIUS, TABLE_TOP_Z, TactileSceneCfg
+from strategies import EDGE_PAD, OBJ_HEIGHT, BoxEstimate, HeightGP, MultiBoxEstimate, edge_direction, serpentine
+
+MAP_LO, MAP_HI, VOXEL = (0.60, -0.10, TABLE_TOP_Z), (1.00, 0.30, TABLE_TOP_Z + 0.16), 0.01
+AREA_LO, AREA_HI = (0.68, -0.02), (0.92, 0.22)  # where pokes may go (same for both strategies)
+SERP_LO, SERP_HI = (0.70, 0.0), (0.90, 0.20)
+if args_cli.cubes:  # several objects need more room: 40 x 40 cm
+    MAP_LO, MAP_HI = (0.56, -0.19, TABLE_TOP_Z), (1.04, 0.29, TABLE_TOP_Z + 0.16)
+    AREA_LO, AREA_HI = (0.60, -0.15), (1.00, 0.25)
+    SERP_LO, SERP_HI = (0.62, -0.13), (0.98, 0.23)
+HOVER_Z = TABLE_TOP_Z + 0.14
+POKE_DEPTH = TABLE_TOP_Z - 0.01
+
+
+def main():
+    sys.stdout.reconfigure(line_buffering=True)
+    use_rerun = "rerun" in [str(v) for v in (args_cli.visualizer if isinstance(args_cli.visualizer, (list, tuple))
+                                             else [args_cli.visualizer])]
+    with launch_simulation(cfg=PhysicsCfg(), launcher_args=args_cli) as physics_cfg:
+        sim = sim_utils.SimulationContext(sim_utils.SimulationCfg(
+            dt=0.005, device=args_cli.device, physics=physics_cfg,
+            visualizer_cfgs=rerun_cfgs(args_cli.visualizer, f"explore_{args_cli.strategy}.rrd", history=False)))
+        sim.set_camera_view(eye=(1.6, 1.2, 1.0), target=(0.8, 0.1, 0.45))
+        scene_cfg = TactileSceneCfg(num_envs=1, env_spacing=3.0)
+        cube_pos = CUBE_POS
+        if args_cli.cube_xy is not None:
+            cube_pos = (args_cli.cube_xy[0], args_cli.cube_xy[1], CUBE_POS[2])
+            scene_cfg.target.init_state.pos = cube_pos
+        cubes_xy = [cube_pos[:2]]
+        if args_cli.cubes:
+            c = args_cli.cubes
+            cubes_xy = [(c[i], c[i + 1]) for i in range(0, len(c) - 1, 2)]
+            scene_cfg.target.init_state.pos = (*cubes_xy[0], CUBE_POS[2])
+            for i, (x, y) in enumerate(cubes_xy[1:], start=1):  # copies of the first cube
+                setattr(scene_cfg, f"target_{i}", replace(
+                    scene_cfg.target, prim_path=f"{{ENV_REGEX_NS}}/Target_{i}",
+                    init_state=replace(scene_cfg.target.init_state, pos=(x, y, CUBE_POS[2]))))
+        scene = instantiate(scene_cfg)
+        sim.reset()
+        rr = None
+        if use_rerun:
+            import rerun as rr
+            if not args_cli.no_window:
+                open_rerun_window()
+
+        bot = Robot(sim, scene, None)
+        register_live_plots(sim, bot)
+        dev = sim.device
+        bmap = BeliefMap(MAP_LO, MAP_HI, VOXEL, device=dev)
+        gp = HeightGP(AREA_LO, AREA_HI, cell=0.01, device=dev)  # smooth height guess: decides where to poke
+        # sharp box fit: the reported shape (one box per object when there are several)
+        box = MultiBoxEstimate(PROBE_RADIUS) if args_cli.cubes else BoxEstimate(PROBE_RADIUS)
+        # Ground truth, for scoring only: footprint of all cubes on the GP grid.
+        truth = torch.zeros(len(gp.cells), dtype=torch.bool, device=dev)
+        for cx, cy in cubes_xy:
+            truth |= ((gp.cells[:, 0] - cx).abs() <= CUBE_SIZE / 2) & ((gp.cells[:, 1] - cy).abs() <= CUBE_SIZE / 2)
+
+        bot.tare(tare_pos=(0.6, 0.1, SAFE_Z))
+        plan = serpentine(SERP_LO, SERP_HI, 0.04)
+        budget = min(args_cli.budget, len(plan)) if args_cli.strategy == "serpentine" else args_cli.budget
+        print(f"[PLAN] strategy={args_cli.strategy}, {budget} pokes")
+
+        here_xy = (AREA_LO[0], 0.1 if not args_cli.cubes else (AREA_LO[1] + AREA_HI[1]) / 2)
+        bot.go_to((here_xy[0], here_xy[1], SAFE_Z), MOVE_SPEED)
+        rows, wall0, t0 = [], time.time(), bot.steps
+        contacts = []
+        for k in range(budget):
+            x, y = plan[k] if args_cli.strategy == "serpentine" else gp.next_poke(here_xy, spread=args_cli.search == "spread")[0]
+            if rr is not None:
+                rr.log("explore/next_poke", rr.Points3D([[x, y, HOVER_Z]], radii=0.008, colors=[[255, 79, 0]]))
+
+            hover = torch.tensor((x, y, HOVER_Z), device=dev)
+            p0 = bot.tip_pos().clone()
+            bot.go_to(hover, MOVE_SPEED)
+            bmap.mark_free_segment(p0, bot.tip_pos().clone(), PROBE_RADIUS)
+            p0 = bot.tip_pos().clone()
+            _, c = bot.go_to((x, y, POKE_DEPTH), PROBE_SPEED, stop_on_contact=True)
+            bmap.mark_free_segment(p0, bot.tip_pos().clone(), PROBE_RADIUS)
+
+            normal, edge = (0.0, 0.0, 1.0), None
+            if c is not None:
+                bmap.mark_contact(c["point"], c["normal"])
+                contacts.append(c["point"].cpu())
+                px, py, pz = c["point"].tolist()
+                height = max(pz - TABLE_TOP_Z, 0.0)
+                normal = c["normal"].tolist()
+            else:
+                px, py, height = x, y, 0.0
+            # edge = tilted force on a hit. Always logged; used only with --use_edges.
+            edge = edge_direction(normal) if height > OBJ_HEIGHT else None
+            box.add(px, py, height, normal if args_cli.use_edges else None)
+            gp.add(px, py, height)  # the GP learns from where the contact really was
+            if edge is not None and args_cli.use_edges:
+                # A tilted force says "the edge is right here, facing this way": tell the GP with one
+                # sample just inside (object height) and one just outside (table).
+                gp.add(px - EDGE_PAD * edge[0], py - EDGE_PAD * edge[1], height)
+                gp.add(px + EDGE_PAD * edge[0], py + EDGE_PAD * edge[1], 0.0)
+            pred = box.footprint(gp.cells)
+            iou = ((pred & truth).sum() / (pred | truth).sum()).item()
+            n_obj = len(box.groups()) if args_cli.cubes else int(bool(box.hits))
+            sim_t = (bot.steps - t0) * bot.dt
+            rows.append({"poke": k + 1, "x": round(px, 4), "y": round(py, 4), "height": round(height, 4),
+                         "nx": round(normal[0], 3), "ny": round(normal[1], 3), "nz": round(normal[2], 3),
+                         "edge": int(edge is not None), "sim_time_s": round(sim_t, 2), "iou": round(iou, 3),
+                         "iou_gp": round(gp.iou(truth), 3), "objects": n_obj})
+            print(f"[{k + 1:2d}/{budget}] poke ({x:.2f}, {y:.2f}) height {height * 100:4.1f} cm{' EDGE' if edge else '     '} | "
+                  f"IoU {iou:.2f} | objects {n_obj} | sim {sim_t:5.1f} s")
+
+            if rr is not None:
+                bmap.log_rerun(rr)
+                rr.log("belief/contacts", rr.Points3D(torch.stack(contacts).numpy(), radii=0.003, colors=[[20, 20, 20]]))
+                fp = gp.cells[pred].cpu()
+                if len(fp):
+                    z = torch.full((len(fp), 1), TABLE_TOP_Z + 0.001)
+                    rr.log("explore/estimated_shape", rr.Boxes3D(centers=torch.cat([fp, z], 1).numpy(),
+                                                                 half_sizes=[[0.005, 0.005, 0.001]],
+                                                                 colors=[[40, 120, 255, 160]], fill_mode="solid"))
+            p0 = bot.tip_pos().clone()
+            bot.go_to(hover, MOVE_SPEED)
+            bmap.mark_free_segment(p0, bot.tip_pos().clone(), PROBE_RADIUS)
+            here_xy = (x, y)
+
+        LOG_DIR.mkdir(exist_ok=True)
+        name = args_cli.strategy + ("-nearest" if args_cli.strategy == "greedy" and args_cli.search == "nearest" else "")
+        out = LOG_DIR / f"explore_{name}{args_cli.tag}.csv"
+        with open(out, "w", newline="") as fh:
+            w = csv.DictWriter(fh, fieldnames=list(rows[0]))
+            w.writeheader()
+            w.writerows(rows)
+        print(f"[DONE] {args_cli.strategy}: final IoU {rows[-1]['iou']:.2f} after {budget} pokes, "
+              f"{rows[-1]['sim_time_s']:.0f} s sim, {time.time() - wall0:.0f} s wall -> {out}")
+
+        if args_cli.keep_open:
+            park = bot.tip_pos().clone()
+            while sim.is_running():
+                bot.go_to(park, MOVE_SPEED, max_time=bot.dt)
+
+
+if __name__ == "__main__":
+    main()
