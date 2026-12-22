@@ -10,7 +10,7 @@ smarter touch planning helps.
 ![Greedy vs RL on the arm, same three-cube table](docs/greedy_vs_rl_m1.gif)
 
 *Same table, 60 touches each, replayed from the arm-sim logs. Greedy never finds the top-left cube
-(IoU 0.44); the RL policy finds all three (IoU 0.69).*
+(IoU 0.54); the RL policy finds all three (IoU 0.77).*
 
 ## Strategies
 
@@ -45,29 +45,34 @@ Fast env, the same 96 random tables for every method (box-fit IoU @60 pokes):
 
 | Method | 1 cube | 2 cubes | 3 cubes | Mean |
 |---|---|---|---|---|
-| Random | 0.44 | 0.49 | 0.46 | 0.46 |
-| Greedy | 0.94 | 0.70 | 0.60 | 0.76 |
-| **RL (PPO)** | **0.99** | **0.87** | **0.76** | **0.88** |
+| Random | 0.54 | 0.51 | 0.54 | 0.53 |
+| Greedy | 0.94 | 0.75 | 0.64 | 0.78 |
+| **RL (PPO)** | **0.99** | **0.94** | **0.82** | **0.92** |
 
 Arm sim, same 3-cube table (`--cubes 0.67 -0.08 0.92 -0.04 0.82 0.17`):
 
 | Method | Cubes found (poke #) | IoU @60 |
 |---|---|---|
-| Greedy | 2 of 3 (11, 46) | 0.60 |
-| **RL** | **3 of 3 (8, 13, 33)** | **0.76** |
+| Greedy | 2 of 3 (11, 46) | 0.58 |
+| **RL** | **3 of 3 (8, 13, 33)** | **0.80** |
 
 Arm sim, 5 multi-cube tables (`./bench.sh m greedy rl`, headless, 60 pokes each):
 
 | Method | Cubes touched | IoU @30 | IoU @60 |
 |---|---|---|---|
-| Greedy | 10 of 14 (never the 3rd cube) | 0.31 | 0.52 |
-| **RL** | **14 of 14** | **0.47** | **0.67** |
+| Greedy | 10 of 14 (never the 3rd cube) | 0.34 | 0.59 |
+| **RL** | **14 of 14** | **0.53** | **0.77** |
 
-RL wins on every table (0.70/0.69/0.60/0.71/0.67 vs 0.57/0.44/0.39/0.59/0.60).
-The same table can score differently between runs (0.76 live vs 0.70 headless) because small contact
+RL wins on every table (0.77/0.77/0.77/0.81/0.73 vs 0.57/0.54/0.56/0.58/0.70).
+The same table can score differently between runs (0.80 live vs 0.77 headless) because small contact
 differences change which cells the policy picks next.
-Known limit: the hit grouping sometimes splits one cube into two "objects" (6 cm link distance),
-which costs some IoU.
+
+**Grouping hits into objects.** Two groups of hits join when a straight line between them crosses no
+miss and the joined hits still fit in a 10 cm square (the object-size prior). A line between two points
+of one box stays inside it, so one cube is never split once two of its hits exist. An earlier rule
+(link hits closer than 6 cm) split one cube into two "objects" early on: in the fast env RL counted
+the objects right at poke 20 only 74% of the time, now 98%, and IoU @60 rose 0.88 → 0.92.
+All numbers above use the new rule (arm-sim logs rescored offline).
 
 **Training:** 256 parallel tables, 300 PPO iterations, about 50 min on a laptop RTX 3060 (6 GB).
 Reward = IoU gain per poke, so an episode's return equals its final shape accuracy.

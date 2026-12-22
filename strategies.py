@@ -159,15 +159,17 @@ class BoxEstimate:
         return (cells[:, 0] >= x0) & (cells[:, 0] <= x1) & (cells[:, 1] >= y0) & (cells[:, 1] <= y1)
 
 
-LINK_DIST = 0.06  # [m] hits closer than this (with no miss between) are the same object (tuned offline)
+MAX_OBJ = 0.10  # [m] widest object we expect: 8 cm cube + a tip radius of graze on each side (prior)
 
 
 class MultiBoxEstimate:
     """Several objects: group the hits into objects, then fit one BoxEstimate per group.
 
-    Two hits belong to the same object when they are close (< LINK_DIST) and no miss lies on the
-    straight line between them (a miss there means table, so a gap). Groups are the connected pieces of
-    that "same object" graph. Two separate objects with no poke between them yet look like one object;
+    Two groups join when some hit of one and some hit of the other have no miss on the straight line
+    between them (a miss there means table, so a gap) and the joined hits still fit in a MAX_OBJ square.
+    The line test can never wrongly cut one cube (a segment inside a box stays inside it), so a single
+    cube is never split once it has two hits; the size cap stops a chain of hits from swallowing
+    neighbouring cubes. Two separate objects with no poke between them yet can still look like one;
     the greedy GP sees that gap as uncertain and pokes it, which splits them."""
 
     def __init__(self, tip_radius):
@@ -177,10 +179,8 @@ class MultiBoxEstimate:
     def add(self, x, y, height, normal=None):
         (self.hits if height > OBJ_HEIGHT else self.misses).append((x, y))
 
-    def _linked(self, a, b, M):
-        a, b = torch.tensor(a), torch.tensor(b)
-        if (a - b).norm() > LINK_DIST:
-            return False
+    def _clear(self, a, b, M):
+        """No miss within one tip radius of segment a-b."""
         if not len(M):
             return True
         ab = b - a
@@ -189,9 +189,14 @@ class MultiBoxEstimate:
         return not bool((gap < self.r).any())
 
     def groups(self):
-        """List of hit index lists, one per object."""
+        """List of hit index lists, one per object. Closest pairs join first."""
+        n = len(self.hits)
+        if n == 0:
+            return []
+        H = torch.tensor(self.hits)
         M = torch.tensor(self.misses) if self.misses else torch.empty(0, 2)
-        n, parent = len(self.hits), list(range(len(self.hits)))
+        parent = list(range(n))
+        lo, hi = H.clone(), H.clone()  # per-root hit bounding box
 
         def root(i):
             while parent[i] != i:
@@ -199,10 +204,18 @@ class MultiBoxEstimate:
                 i = parent[i]
             return i
 
-        for i in range(n):
-            for j in range(i + 1, n):
-                if root(i) != root(j) and self._linked(self.hits[i], self.hits[j], M):
-                    parent[root(i)] = root(j)
+        D = torch.cdist(H, H)
+        iu = torch.triu_indices(n, n, 1)
+        for k in D[iu[0], iu[1]].argsort().tolist():
+            i, j = iu[0, k].item(), iu[1, k].item()
+            ri, rj = root(i), root(j)
+            if ri == rj:
+                continue
+            nlo, nhi = torch.minimum(lo[ri], lo[rj]), torch.maximum(hi[ri], hi[rj])
+            if bool(((nhi - nlo) > MAX_OBJ).any()) or not self._clear(H[i], H[j], M):
+                continue
+            parent[ri] = rj
+            lo[rj], hi[rj] = nlo, nhi
         out = {}
         for i in range(n):
             out.setdefault(root(i), []).append(i)

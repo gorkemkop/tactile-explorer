@@ -22,7 +22,11 @@ def run(choose, num=128, horizon=60, seed=123, device="cuda"):
     box_curves = torch.zeros(num, horizon)
     boxes = [MultiBoxEstimate(R) for _ in range(num)]
     truth = env.truth.clone()
-    n_cubes = env.active.sum(-1).cpu()
+    rects, active = env.rects.clone().cpu(), env.active.clone().cpu()
+    n_cubes = active.sum(-1)
+    touched = [set() for _ in range(num)]
+    n_groups = torch.zeros(num, horizon, dtype=torch.long)
+    n_touched = torch.zeros(num, horizon, dtype=torch.long)
     for k in range(horizon):
         a = choose(env, k)
         t = env.t.clone()
@@ -32,10 +36,17 @@ def run(choose, num=128, horizon=60, seed=123, device="cuda"):
         if k < horizon - 1:
             curves_env.append(env.iou.clone())
         for i in range(num):
-            boxes[i].add(rec[i, 0].item(), rec[i, 1].item(), 0.08 if hit[i] else 0.0)
+            x, y = rec[i, 0].item(), rec[i, 1].item()
+            boxes[i].add(x, y, 0.08 if hit[i] else 0.0)
+            if hit[i]:  # which cube was touched (rec lies on its footprint)
+                r = rects[i]
+                inside = active[i] & (r[:, 0] - 1e-4 <= x) & (x <= r[:, 1] + 1e-4) & (r[:, 2] - 1e-4 <= y) & (y <= r[:, 3] + 1e-4)
+                touched[i].update(inside.nonzero().flatten().tolist())
+            n_groups[i, k] = len(boxes[i].groups())
+            n_touched[i, k] = len(touched[i])
             fp = boxes[i].footprint(env.cells)
             box_curves[i, k] = ((fp & truth[i]).sum() / (fp | truth[i]).sum().clamp(min=1)).item()
-    return {"box": box_curves, "n_cubes": n_cubes}
+    return {"box": box_curves, "n_cubes": n_cubes, "groups": n_groups, "touched": n_touched}
 
 
 def greedy_chooser(spread=True):
@@ -82,13 +93,21 @@ def summary(name, res):
     for k in (1, 2, 3):
         m = n == k
         line += f" {k} cube(s) @60 {c[m, -1].mean():.2f}"
+    g, t = res["groups"], res["touched"]
+    line += " | count ok"
+    for k in (19, 39, 59):
+        line += f" @{k + 1} {(g[:, k] == t[:, k]).float().mean():.2f}"
+    line += f" | split {(g > t).float().mean():.2f} merge {(g < t).float().mean():.2f}"
     print(line)
 
 
 if __name__ == "__main__":
     num = int(sys.argv[1]) if len(sys.argv) > 1 else 64
-    summary("random", run(random_chooser, num))
-    summary("greedy", run(greedy_chooser(True), num))
     ckpt = sys.argv[2] if len(sys.argv) > 2 else "rl/checkpoints/ppo_v1_best.pt"
+    short = "--short" in sys.argv  # greedy + RL argmax only
+    if not short:
+        summary("random", run(random_chooser, num))
+    summary("greedy", run(greedy_chooser(True), num))
     summary("RL (argmax)", run(rl_chooser(ckpt, True), num))
-    summary("RL (sample)", run(rl_chooser(ckpt, False), num))
+    if not short:
+        summary("RL (sample)", run(rl_chooser(ckpt, False), num))

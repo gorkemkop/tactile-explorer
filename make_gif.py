@@ -13,6 +13,7 @@ import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 from matplotlib.patches import Rectangle
+import torch
 from PIL import Image
 
 CUBE_SIZE, PROBE_RADIUS = 0.08, 0.01  # same as scene_cfg.py (importing it needs Isaac Lab)
@@ -21,6 +22,8 @@ from strategies import OBJ_HEIGHT, MultiBoxEstimate
 ROOT = Path(__file__).parent
 AREA = ((0.60, 1.00), (-0.15, 0.25))
 FPS, HOLD_S = 6, 3
+_g = torch.arange(0, 0.48, 0.0025)
+CELLS = torch.stack(torch.meshgrid(0.56 + _g, -0.19 + _g, indexing="ij"), -1).reshape(-1, 2)  # 2.5 mm grid
 
 
 def multi_tables():
@@ -55,7 +58,11 @@ def draw(ax, title, cubes, rows, k):
     est = MultiBoxEstimate(PROBE_RADIUS)
     for r in rows[:k]:
         est.add(r["x"], r["y"], r["height"])
-    for b in est.boxes():
+    boxes = est.boxes()
+    fp = torch.zeros(len(CELLS), dtype=torch.bool)
+    for b in boxes:
+        fp |= b.footprint(CELLS)
+    for b in boxes:
         (x0, x1), (y0, y1) = b.bounds()
         ax.add_patch(Rectangle((y0, x0), y1 - y0, x1 - x0, fill=False, ec="#2a7de1", lw=2, zorder=3))
     for i, r in enumerate(rows[:k]):
@@ -67,8 +74,11 @@ def draw(ax, title, cubes, rows, k):
         else:
             ax.scatter(r["y"], r["x"], s=40 if last else 14, c="black" if last else "#555555",
                        marker="x", zorder=4, linewidths=2 if last else 1)
-    iou = rows[k - 1]["iou"] if k else 0.0
-    found = int(rows[k - 1]["objects"]) if k else 0
+    truth = torch.zeros(len(CELLS), dtype=torch.bool)
+    for c in cubes:
+        truth |= ((CELLS[:, 0] - c[0]).abs() <= CUBE_SIZE / 2) & ((CELLS[:, 1] - c[1]).abs() <= CUBE_SIZE / 2)
+    iou = ((fp & truth).sum() / (fp | truth).sum()).item()  # rescored with the current grouping rule
+    found = len(boxes)
     ax.set_title(f"{title}\npoke {k:2d}   IoU {iou:.2f}   objects {found}", fontsize=12, family="monospace")
 
 
