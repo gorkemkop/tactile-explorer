@@ -17,7 +17,7 @@ import torch
 from PIL import Image
 
 CUBE_SIZE, PROBE_RADIUS = 0.08, 0.01  # same as scene_cfg.py (importing it needs Isaac Lab)
-from strategies import OBJ_HEIGHT, MultiBoxEstimate
+from strategies import HIT_HEIGHT, MultiBoxEstimate
 
 ROOT = Path(__file__).parent
 AREA = ((0.60, 1.00), (-0.15, 0.25))
@@ -66,7 +66,7 @@ def draw(ax, title, cubes, rows, k):
         (x0, x1), (y0, y1) = b.bounds()
         ax.add_patch(Rectangle((y0, x0), y1 - y0, x1 - x0, fill=False, ec="#2a7de1", lw=2, zorder=3))
     for i, r in enumerate(rows[:k]):
-        hit = r["height"] > OBJ_HEIGHT
+        hit = r["height"] > HIT_HEIGHT
         last = i == k - 1
         if hit:
             ax.scatter(r["y"], r["x"], s=40 if last else 14, c="#e8590c", zorder=4,

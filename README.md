@@ -1,7 +1,8 @@
 # Tactile Explorer
 
 A UR10e with a wrist force/torque sensor and a probe finger finds objects on a table **by touch alone**
-(no camera), keeps a belief map of what it has felt, and chooses where to touch next.
+(no camera), keeps a belief map of what it has felt, and chooses where to touch next. With a gripper
+instead of the probe, it then picks up what it found.
 Built in Isaac Lab 3.0 with the Newton (MuJoCo-Warp) physics backend.
 
 It follows on from my thesis, which used a blind serpentine sweep. The question here is how much
@@ -69,7 +70,7 @@ differences change which cells the policy picks next.
 
 **Grouping hits into objects.** Two groups of hits join when a straight line between them crosses no
 miss and the joined hits still fit in a 10 cm square (the object-size prior). A line between two points
-of one box stays inside it, so one cube is never split once two of its hits exist. An earlier rule
+of one box stays inside it, so one cube is not split as long as no touch on it is misread as table. An earlier rule
 (link hits closer than 6 cm) split one cube into two "objects" early on: in the fast env RL counted
 the objects right at poke 20 only 74% of the time, now 98%, and IoU @60 rose 0.88 → 0.92.
 All numbers above use the new rule (arm-sim logs rescored offline).
@@ -81,15 +82,43 @@ Contact sensing: the probe tip is a 1 cm sphere. A contact is detected when the 
 wrist force exceeds 1.5 N (debounced). Contact points are accurate to about 0.2 mm, and normals to 9-13°
 (friction).
 
+## Search and grasp with one tool
+
+With `--grasp` the arm searches with the closed fingers of a parallel-jaw gripper, then opens them and
+picks up the object it has touched most, at the centre it **estimated by touch**. It judges success from
+what it can feel: the weight on the wrist and how far the jaws stayed open.
+
+Same 5 multi-cube tables, RL policy, 60 pokes each (headless):
+
+| Tool | Cubes touched | IoU @30 | IoU @60 | Grasps |
+|---|---|---|---|---|
+| Probe | 14 of 14 | 0.53 | 0.77 | - |
+| Gripper | 14 of 14 | 0.62 | 0.79 | **5 of 5** |
+
+- The policy was trained for the probe and runs on the gripper without retraining. Five tables are too
+  few to call the gripper better.
+- One cube is grasped per table. The estimated centre was 1-11 mm off, and the cube rose about 14 cm.
+- The fingertip is flat, so the contact point is taken as the centre of pressure from force and torque.
+- The gripper is a simple two-finger design (`jaw_gripper.py`). The stock Robotiq 2F-140 is a closed
+  linkage that went unstable under Newton in my tests.
+- The gripper runs use MuJoCo's elliptic friction cone with `impratio` 10. With the defaults, a held
+  cube slipped 16 mm; now it slips about 0.5 mm.
+
+**Limits:** cubes are aligned with the table axes. Rotated cubes, other shapes and clearing a whole
+table are not done yet.
+
 ## Files
 
 | File | What |
 |---|---|
-| `scene_cfg.py` | UR10e on a table, probe finger, target cube(s) |
+| `scene_cfg.py` | UR10e on a table, probe finger or gripper, target cube(s) |
 | `probe_robot.py` | Robot class: IK motion, F/T tare and gravity compensation, contact detection |
 | `belief_map.py` | 3D log-odds voxel belief map |
 | `strategies.py` | Serpentine, GP greedy, box and multi-box shape estimates |
-| `explore.py` | Main experiment (one run) |
+| `explore.py` | Main experiment (one run), optionally followed by a grasp |
+| `jaw_gripper.py` | UR10e with a parallel-jaw gripper |
+| `pick.py` | Grasp and lift at a given position, success judged from wrist force and jaw opening |
+| `grip_test.py`, `grip_lift.py` | Gripper checks: open/close, lifting a cube at a known position |
 | `bench.sh`, `bench_plot.py` | Benchmark over cube positions and plot |
 | `make_gif.py` | Greedy vs RL replay GIF from the logs (`python make_gif.py m1`) |
 | `rl/touch_env.py` | Batched GPU touch env (contact model, 1-3 random cubes) |
@@ -107,6 +136,8 @@ python explore.py --strategy greedy --visualizer rerun
 python explore.py --strategy greedy --visualizer rerun --cubes 0.67 -0.08 0.92 -0.04 0.82 0.17 --budget 60
 # RL policy on the arm
 python explore.py --strategy rl --visualizer rerun --cubes 0.67 -0.08 0.92 -0.04 0.82 0.17 --budget 60
+# search with the gripper, then grasp what was found
+python explore.py --strategy rl --budget 25 --grasp --visualizer rerun
 # train (~50 min) and compare with greedy
 python -m rl.train --iters 300 --name ppo_v1 && python -m rl.evaluate 96
 # benchmark (headless, ~35 min), then plot

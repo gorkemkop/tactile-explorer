@@ -8,7 +8,7 @@ from pathlib import Path
 import torch
 
 from isaaclab.controllers import DifferentialIKController, DifferentialIKControllerCfg
-from isaaclab.utils.math import quat_apply, quat_from_matrix
+from isaaclab.utils.math import quat_apply, quat_apply_inverse, quat_from_matrix
 
 from force_plot import ForcePlot  # noqa: F401  (re-exported for the scripts)
 from scene_cfg import PROBE_LENGTH, PROBE_RADIUS
@@ -27,9 +27,6 @@ FLANGE = "wrist_3_link"
 
 LOG_DIR = Path(__file__).parent / "logs"
 
-TIP_LOCAL = torch.tensor([0.0, 0.0, PROBE_LENGTH])  # tip sphere centre in the flange frame
-
-
 def fmt(v, n=3):
     return "[" + ", ".join(f"{x:+.{n}f}" for x in v.tolist()) + "]"
 
@@ -37,27 +34,35 @@ def fmt(v, n=3):
 class Robot:
     """Small wrapper: move the probe tip with IK and read the gravity-compensated wrench."""
 
-    def __init__(self, sim, scene, plot=None):
+    def __init__(self, sim, scene, plot=None, tip_offset=PROBE_LENGTH, jaw_joints=(), flat_tip=None):
+        """tip_offset: tool point along flange +z [m] (probe tip centre, or the gripper's fingertip plane).
+        jaw_joints: gripper joint names; their position target is self.jaw_target (set by the caller).
+        flat_tip: (half x, half y) of a flat fingertip in the flange frame. The contact point then comes
+        from force + torque (centre of pressure) instead of the probe's sphere geometry."""
         self.sim, self.scene, self.plot = sim, scene, plot
         self.tared = False
+        self.tip_offset, self.flat_tip = tip_offset, flat_tip
         self.last_f = [0.0, 0.0, 0.0]  # latest compensated force (world), read by the live plots
         self.on_step = []  # callbacks f(robot) run after every physics step (e.g. belief-map updates)
         self.robot, self.ft = scene["robot"], scene["ft"]
         self.dt = sim.get_physics_dt()
         dev = sim.device
-        self.tip_local = TIP_LOCAL.to(dev).unsqueeze(0)
+        self.tip_local = torch.tensor([[0.0, 0.0, tip_offset]], device=dev)
 
         r = self.robot
         self.ee = r.body_names.index(FLANGE)
         self.ee_jac = self.ee - 1 if r.is_fixed_base else self.ee
         self.ft_idx = self.ft.find_bodies(FLANGE)[0][0]
         self.jac_cols = [j + r.num_base_dofs for j in range(r.num_joints)]
+        self.jaw_ids = [r.joint_names.index(n) for n in jaw_joints]
+        self.jaw_target = r.data.default_joint_pos.torch[0, self.jaw_ids].clone() if self.jaw_ids else None
         self.ik = DifferentialIKController(
             DifferentialIKControllerCfg(command_type="pose", use_relative_mode=False, ik_method="dls"),
             num_envs=1, device=dev,
         )
         self.sag_comp = torch.zeros(1, r.num_joints, device=dev)
         self.weight_w = torch.zeros(3, device=dev)  # learned in tare()
+        self.torque0 = torch.zeros(3, device=dev)  # resting torque, flange frame (tool is always held down)
         # Tool orientation we keep for the whole run: probe pointing exactly straight down.
         # Columns = where the flange's local x, y, z axes point in the world.
         # (local z = along the probe -> world down; x, y chosen to match the UR10e start pose)
@@ -94,6 +99,9 @@ class Robot:
 
     # -- stepping ----------------------------------------------------------------------------
     def _step(self, joint_target):
+        if self.jaw_ids:  # the IK leaves the fingers alone: they follow their own target
+            joint_target = joint_target.clone()
+            joint_target[:, self.jaw_ids] = self.jaw_target
         self.robot.set_joint_position_target_index(target=joint_target)
         self.scene.write_data_to_sim()
         self.sim.step(render=self.steps % RENDER_EVERY == 0)
@@ -121,11 +129,12 @@ class Robot:
         for _ in range(SETTLE_STEPS):
             self.go_to(tare_pos, MOVE_SPEED, max_time=self.dt)
         # 3) measure: average the reading, rotated into the world frame
-        acc = torch.zeros(3, device=self.sim.device)
+        acc, acc_t = torch.zeros(3, device=self.sim.device), torch.zeros(3, device=self.sim.device)
         for _ in range(TARE_STEPS):
             self.go_to(tare_pos, MOVE_SPEED, max_time=self.dt)
             acc += quat_apply(self.flange_quat(), self.raw_force_sensor().unsqueeze(0))[0]
-        self.weight_w = acc / TARE_STEPS
+            acc_t += self.ft.data.torque.torch[0, self.ft_idx]
+        self.weight_w, self.torque0 = acc / TARE_STEPS, acc_t / TARE_STEPS
         self.tared = True
         print(f"[TARE] weight below sensor (world) = {fmt(self.weight_w)} N  (|w| = {self.weight_w.norm():.3f} N)")
 
@@ -171,9 +180,23 @@ class Robot:
         # The sensor measures the force the arm exerts on the probe, which balances the push from the
         # surface. So the surface pushes along -f, and the surface normal points along -f.
         normal = -f_world / f_world.norm()
+        if self.flat_tip is not None:
+            return {"force": f_world, "normal": normal, "point": self._pressure_point(f_world)}
         # The contact is on the tip sphere, on the side facing the surface.
         point = self.tip_pos() - PROBE_RADIUS * normal
         return {"force": f_world, "normal": normal, "point": point}
+
+
+    def _pressure_point(self, f_world):
+        """Where on the flat fingertip the push acts (world). A force F at p = (px, py, L) makes the
+        torque t = p x F about the flange, so two torque components give px and py."""
+        f = quat_apply_inverse(self.flange_quat(), f_world.unsqueeze(0))[0]
+        t = self.ft.data.torque.torch[0, self.ft_idx] - self.torque0
+        L, (hx, hy) = self.tip_offset, self.flat_tip
+        px = ((L * f[0] - t[1]) / f[2]).clamp(-hx, hx)
+        py = ((L * f[1] + t[0]) / f[2]).clamp(-hy, hy)
+        p = torch.stack([px, py, torch.full_like(px, L)]).unsqueeze(0)
+        return (self.robot.data.body_pos_w.torch[:, self.ee] + quat_apply(self.flange_quat(), p))[0]
 
 
 def rerun_cfgs(visualizer_arg, rrd_name="run.rrd", history=True):

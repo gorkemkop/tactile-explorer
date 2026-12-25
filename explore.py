@@ -31,11 +31,17 @@ parser.add_argument("--cubes", type=float, nargs="+", default=None,
 parser.add_argument("--tag", default="", help="Suffix for the result CSV, e.g. a run number.")
 parser.add_argument("--use_edges", action="store_true",
                     help="Let tilted-force edge contacts pin the box sides (off: too noisy so far, see strategies.py).")
+parser.add_argument("--tool", default="probe", choices=["probe", "gripper"],
+                    help="gripper: touch with the closed parallel-jaw fingers instead of the probe.")
+parser.add_argument("--grasp", action="store_true",
+                    help="After the search, pick up the best-known object at its ESTIMATED position (implies --tool gripper).")
 parser.add_argument("--keep_open", action="store_true", help="Keep the sim running at the end.")
 parser.add_argument("--no_window", action="store_true", help="With Rerun: don't open the desktop window.")
 add_launcher_args(parser)
 parser.set_defaults(visualizer=["newton_gl"])
 args_cli = parser.parse_args()
+if args_cli.grasp:
+    args_cli.tool = "gripper"
 
 import csv
 import sys
@@ -50,8 +56,8 @@ from isaaclab.utils import instantiate, replace
 from belief_map import BeliefMap
 from probe_robot import LOG_DIR, MOVE_SPEED, PROBE_SPEED, SAFE_Z, Robot, open_rerun_window, register_live_plots, \
     rerun_cfgs
-from scene_cfg import CUBE_POS, CUBE_SIZE, PROBE_RADIUS, TABLE_TOP_Z, TactileSceneCfg
-from strategies import EDGE_PAD, OBJ_HEIGHT, BoxEstimate, HeightGP, MultiBoxEstimate, edge_direction, serpentine
+from scene_cfg import CUBE_POS, CUBE_SIZE, PROBE_RADIUS, TABLE_TOP_Z, TactileJawSceneCfg, TactileSceneCfg
+from strategies import EDGE_PAD, HIT_HEIGHT, BoxEstimate, HeightGP, MultiBoxEstimate, edge_direction, serpentine
 
 MAP_LO, MAP_HI, VOXEL = (0.60, -0.10, TABLE_TOP_Z), (1.00, 0.30, TABLE_TOP_Z + 0.16), 0.01
 AREA_LO, AREA_HI = (0.68, -0.02), (0.92, 0.22)  # where pokes may go (same for both strategies)
@@ -69,11 +75,15 @@ def main():
     use_rerun = "rerun" in [str(v) for v in (args_cli.visualizer if isinstance(args_cli.visualizer, (list, tuple))
                                              else [args_cli.visualizer])]
     with launch_simulation(cfg=PhysicsCfg(), launcher_args=args_cli) as physics_cfg:
+        if args_cli.tool == "gripper":
+            from jaw_gripper import JAW_JOINTS, TCP_Z, TIP_HALF
+            from pick import grasp_solver, pick
+            grasp_solver(physics_cfg)
         sim = sim_utils.SimulationContext(sim_utils.SimulationCfg(
             dt=0.005, device=args_cli.device, physics=physics_cfg,
             visualizer_cfgs=rerun_cfgs(args_cli.visualizer, f"explore_{args_cli.strategy}.rrd", history=False)))
         sim.set_camera_view(eye=(1.6, 1.2, 1.0), target=(0.8, 0.1, 0.45))
-        scene_cfg = TactileSceneCfg(num_envs=1, env_spacing=3.0)
+        scene_cfg = (TactileJawSceneCfg if args_cli.tool == "gripper" else TactileSceneCfg)(num_envs=1, env_spacing=3.0)
         cube_pos = CUBE_POS
         if args_cli.cube_xy is not None:
             cube_pos = (args_cli.cube_xy[0], args_cli.cube_xy[1], CUBE_POS[2])
@@ -95,7 +105,11 @@ def main():
             if not args_cli.no_window:
                 open_rerun_window()
 
-        bot = Robot(sim, scene, None)
+        if args_cli.tool == "gripper":
+            bot = Robot(sim, scene, None, tip_offset=TCP_Z, jaw_joints=JAW_JOINTS, flat_tip=TIP_HALF)
+            bot.jaw_target[:] = 0.0  # closed fingers = the probe
+        else:
+            bot = Robot(sim, scene, None)
         register_live_plots(sim, bot)
         dev = sim.device
         bmap = BeliefMap(MAP_LO, MAP_HI, VOXEL, device=dev)
@@ -159,12 +173,12 @@ def main():
             else:
                 px, py, height = x, y, 0.0
             # edge = tilted force on a hit. Always logged; used only with --use_edges.
-            edge = edge_direction(normal) if height > OBJ_HEIGHT else None
+            edge = edge_direction(normal) if height > HIT_HEIGHT else None
             box.add(px, py, height, normal if args_cli.use_edges else None)
             gp.add(px, py, height)  # the GP learns from where the contact really was
             if args_cli.strategy == "rl":  # tell the policy what this poke felt
                 rl_env.pts[0, k] = torch.tensor((px, py), device=dev)
-                rl_env.hit[0, k] = height > OBJ_HEIGHT
+                rl_env.hit[0, k] = height > HIT_HEIGHT
                 rl_env.used[0, k] = True
                 rl_env.visited[0, cell] = True
                 rl_env.t[0] = k + 1
@@ -207,6 +221,27 @@ def main():
             w.writerows(rows)
         print(f"[DONE] {args_cli.strategy}: final IoU {rows[-1]['iou']:.2f} after {budget} pokes, "
               f"{rows[-1]['sim_time_s']:.0f} s sim, {time.time() - wall0:.0f} s wall -> {out}")
+
+        if args_cli.grasp:
+            boxes = [b for b in (box.boxes() if args_cli.cubes else [box]) if b.hits]
+            if not boxes:
+                print("[GRASP] nothing found, nothing to pick")
+            else:
+                (x0, x1), (y0, y1) = max(boxes, key=lambda b: len(b.hits)).bounds()
+                gx, gy = (x0 + x1) / 2, (y0 + y1) / 2
+                top = max(TABLE_TOP_Z + r["height"] for r in rows
+                          if r["height"] > HIT_HEIGHT and x0 <= r["x"] <= x1 and y0 <= r["y"] <= y1)
+                # truth, for scoring only
+                ti = min(range(len(cubes_xy)), key=lambda i: (cubes_xy[i][0] - gx) ** 2 + (cubes_xy[i][1] - gy) ** 2)
+                obj = scene["target" if ti == 0 else f"target_{ti}"]
+                before = obj.data.root_pos_w.torch[0].clone()
+                err = ((before[0] - gx) ** 2 + (before[1] - gy) ** 2).sqrt().item()
+                print(f"[GRASP] estimated centre ({gx:.3f}, {gy:.3f}), size {(x1 - x0) * 100:.1f} x {(y1 - y0) * 100:.1f} cm, "
+                      f"centre error {err * 1000:.0f} mm")
+                res = pick(bot, gx, gy, top)
+                rise = (obj.data.root_pos_w.torch[0] - before)[2].item()
+                print(f"[GRASP] robot feels: {'HOLDING' if res['ok'] else 'FAILED (' + res['why'] + ')'}, weight {res['weight']:.2f} N, "
+                      f"width {res['opening'] * 100:.1f} cm | truth: object rose {rise * 100:.1f} cm")
 
         if args_cli.keep_open:
             park = bot.tip_pos().clone()

@@ -123,3 +123,19 @@ class TactileSceneCfg(InteractiveSceneCfg):
     # We read only the one at the wrist (child body = wrist_3_link), like a real wrist sensor.
     ft = JointWrenchSensorCfg(prim_path="{ENV_REGEX_NS}/Robot")
 
+
+
+@configclass
+class TactileJawSceneCfg(TactileSceneCfg):
+    """Same world, but the probe finger is swapped for the parallel-jaw gripper (jaw_gripper.py)."""
+
+    def __post_init__(self):
+        super().__post_init__()
+        from jaw_gripper import UR10E_JAW_CFG  # noqa: PLC0415
+
+        self.robot = replace(self.robot, spawn=UR10E_JAW_CFG.spawn,
+                             init_state=replace(self.robot.init_state, joint_pos={
+                                 **self.robot.init_state.joint_pos, **UR10E_JAW_CFG.init_state.joint_pos,
+                                 "shoulder_pan_joint": 0.0}),
+                             actuators=UR10E_JAW_CFG.actuators)
+        self.probe_rod = self.probe_tip = self.probe_rod_visual = self.probe_tip_visual = None

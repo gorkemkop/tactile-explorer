@@ -17,6 +17,8 @@ least sure whether there is an object.
 import torch
 
 OBJ_HEIGHT = 0.04      # [m] yes/no line for "object here": half the expected object height (tuned offline)
+HIT_HEIGHT = 0.005     # [m] a touch that stops this far above the table felt an object. Table touches read < 1.1 mm;
+                       # a tip scraping down a side wall can stop at any height, so half the object height is too strict
 LENGTH_SCALE = 0.02    # [m] how far one poke "informs" its neighbours in the GP (tuned offline)
 SIGNAL_STD = 0.05      # [m] expected spread of heights (objects are ~5-10 cm tall)
 NOISE_STD = 0.003      # [m] measurement noise of a poke height
@@ -109,7 +111,7 @@ class BoxEstimate:
 
     Why: the GP is a smooth model, so it turns the cube's sharp edge into a ramp and the estimated shape
     spills ~1-2 cm past the real edge. Here we assume the object is a box (true for this scene):
-      - every hit (contact above OBJ_HEIGHT) is inside the box,
+      - every hit (contact above HIT_HEIGHT) is inside the box,
       - every miss is outside, and the tip sphere clears a disk of tip_radius around it,
       - an edge contact (tilted force) pins one side exactly where it touched.
     Each side sits at a pinned edge if there is one, otherwise halfway between the outermost hit and
@@ -120,8 +122,8 @@ class BoxEstimate:
         self.hits, self.misses, self.edges = [], [], []  # edges: (x, y, outward_x, outward_y)
 
     def add(self, x, y, height, normal=None):
-        (self.hits if height > OBJ_HEIGHT else self.misses).append((x, y))
-        d = edge_direction(normal) if (normal is not None and height > OBJ_HEIGHT) else None
+        (self.hits if height > HIT_HEIGHT else self.misses).append((x, y))
+        d = edge_direction(normal) if (normal is not None and height > HIT_HEIGHT) else None
         if d is not None:
             self.edges.append((x, y, d[0], d[1]))
         return d
@@ -168,7 +170,7 @@ class MultiBoxEstimate:
     Two groups join when some hit of one and some hit of the other have no miss on the straight line
     between them (a miss there means table, so a gap) and the joined hits still fit in a MAX_OBJ square.
     The line test can never wrongly cut one cube (a segment inside a box stays inside it), so a single
-    cube is never split once it has two hits; the size cap stops a chain of hits from swallowing
+    cube stays whole as long as no touch on it is misread as table (see HIT_HEIGHT); the size cap stops a chain of hits from swallowing
     neighbouring cubes. Two separate objects with no poke between them yet can still look like one;
     the greedy GP sees that gap as uncertain and pokes it, which splits them."""
 
@@ -177,7 +179,7 @@ class MultiBoxEstimate:
         self.hits, self.misses = [], []
 
     def add(self, x, y, height, normal=None):
-        (self.hits if height > OBJ_HEIGHT else self.misses).append((x, y))
+        (self.hits if height > HIT_HEIGHT else self.misses).append((x, y))
 
     def _clear(self, a, b, M):
         """No miss within one tip radius of segment a-b."""
