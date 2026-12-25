@@ -26,18 +26,25 @@ GAP_NORM = 0.20      # [m] distance-to-nearest-poke channel is divided by this a
 OBS_CH = 5           # hits, misses, estimate, gap, time left
 
 
-def make_cells(device):
-    xs = torch.arange(LO[0], HI[0] + 1e-6, CELL, device=device)
-    ys = torch.arange(LO[1], HI[1] + 1e-6, CELL, device=device)
+def grid_shape(lo, hi):
+    return round((hi[0] - lo[0]) / CELL) + 1, round((hi[1] - lo[1]) / CELL) + 1
+
+
+def make_cells(device, lo=LO, hi=HI):
+    nx, ny = grid_shape(lo, hi)
+    xs = lo[0] + CELL * torch.arange(nx, device=device)
+    ys = lo[1] + CELL * torch.arange(ny, device=device)
     gx, gy = torch.meshgrid(xs, ys, indexing="ij")
-    return torch.stack([gx.reshape(-1), gy.reshape(-1)], -1)  # (1681, 2)
+    return torch.stack([gx.reshape(-1), gy.reshape(-1)], -1)  # (nx * ny, 2)
 
 
 class TouchEnv:
-    def __init__(self, num_envs, horizon=60, device="cuda", seed=0):
+    def __init__(self, num_envs, horizon=60, device="cuda", seed=0, lo=LO, hi=HI, max_cubes=MAX_CUBES):
         self.B, self.T, self.dev = num_envs, horizon, device
+        self.lo, self.hi, self.max_cubes = lo, hi, max_cubes  # other areas than the training one are allowed
+        self.nx, self.ny = grid_shape(lo, hi)
         self.g = torch.Generator(device=device).manual_seed(seed)
-        self.cells = make_cells(device)
+        self.cells = make_cells(device, lo, hi)
         self.C = len(self.cells)
         self.reset_all()
 
@@ -45,10 +52,10 @@ class TouchEnv:
     def _sample_cubes(self, n):
         """Random 1-3 non-overlapping 8 cm cubes, fully inside the area. Returns rects (n,3,4) x0 x1 y0 y1, active (n,3)."""
         h = CUBE / 2
-        k = torch.randint(1, MAX_CUBES + 1, (n,), generator=self.g, device=self.dev)
+        k = torch.randint(1, self.max_cubes + 1, (n,), generator=self.g, device=self.dev)
         centers = torch.zeros(n, MAX_CUBES, 2, device=self.dev)
-        lo = torch.tensor([LO[0] + h, LO[1] + h], device=self.dev)
-        span = torch.tensor([HI[0] - LO[0] - CUBE, HI[1] - LO[1] - CUBE], device=self.dev)
+        lo = torch.tensor([self.lo[0] + h, self.lo[1] + h], device=self.dev)
+        span = torch.tensor([self.hi[0] - self.lo[0] - CUBE, self.hi[1] - self.lo[1] - CUBE], device=self.dev)
         for j in range(MAX_CUBES):
             ok = torch.zeros(n, dtype=torch.bool, device=self.dev)
             for _ in range(50):  # rejection sampling, vectorised over envs
@@ -119,12 +126,12 @@ class TouchEnv:
         miss.scatter_(1, cell_of, (self.used & ~self.hit).float())
         tleft = (1 - self.t.float() / self.T)[:, None].expand(-1, self.C)
         o = torch.stack([hits, miss, est.float(), (gap / GAP_NORM).clamp(max=1), tleft], 1)
-        return o.view(self.B, OBS_CH, N, N)
+        return o.view(self.B, OBS_CH, self.nx, self.ny)
 
     def cell_index(self, xy):
-        ix = ((xy[..., 0] - LO[0]) / CELL).round().long().clamp(0, N - 1)
-        iy = ((xy[..., 1] - LO[1]) / CELL).round().long().clamp(0, N - 1)
-        return ix * N + iy
+        ix = ((xy[..., 0] - self.lo[0]) / CELL).round().long().clamp(0, self.nx - 1)
+        iy = ((xy[..., 1] - self.lo[1]) / CELL).round().long().clamp(0, self.ny - 1)
+        return ix * self.ny + iy
 
     # ---------- step ----------
     def poke(self, xy):

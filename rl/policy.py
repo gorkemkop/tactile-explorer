@@ -34,7 +34,10 @@ class ActorCritic(nn.Module):
         self.critic = nn.Sequential(nn.Linear(2 * ch, 64), nn.ReLU(), nn.Linear(64, 1))
 
     def forward(self, obs, mask):
-        x = torch.cat([obs.float(), self.coords.expand(len(obs), -1, -1, -1)], 1)
+        coords = self.coords
+        if obs.shape[-2:] != coords.shape[-2:]:  # another table area: stretch the coordinates over it
+            coords = nn.functional.interpolate(coords, size=obs.shape[-2:], mode="bilinear", align_corners=True)
+        x = torch.cat([obs.float(), coords.expand(len(obs), -1, -1, -1)], 1)
         f = self.trunk(self.stem(x))
         logits = self.actor(f).flatten(1).float().masked_fill(~mask, -1e9)  # no repeat pokes
         pooled = torch.cat([f.mean((2, 3)), f.amax((2, 3))], 1)

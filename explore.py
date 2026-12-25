@@ -25,9 +25,13 @@ parser.add_argument("--policy", default="rl/checkpoints/ppo_v1_best.pt", help="R
 parser.add_argument("--search", default="spread", choices=["spread", "nearest"],
                     help="Greedy before the first hit: spread out (farthest point) or nearest cell (old).")
 parser.add_argument("--budget", type=int, default=36, help="Number of pokes.")
+parser.add_argument("--stop_after_hit", type=int, default=None,
+                    help="End the search this many pokes after the first touch on an object (default: use the whole budget).")
 parser.add_argument("--cube_xy", type=float, nargs=2, default=None, help="Move the cube (x y) for benchmarks.")
 parser.add_argument("--cubes", type=float, nargs="+", default=None,
                     help="Several cubes: x1 y1 x2 y2 ... Uses the large 40 cm poke area and one box per object.")
+parser.add_argument("--area", default="normal", choices=["normal", "large"],
+                    help="large: 70 x 100 cm, about as far as the arm reaches with the tool pointing down.")
 parser.add_argument("--tag", default="", help="Suffix for the result CSV, e.g. a run number.")
 parser.add_argument("--use_edges", action="store_true",
                     help="Let tilted-force edge contacts pin the box sides (off: too noisy so far, see strategies.py).")
@@ -66,6 +70,10 @@ if args_cli.cubes or args_cli.strategy == "rl":  # several objects need more roo
     MAP_LO, MAP_HI = (0.56, -0.19, TABLE_TOP_Z), (1.04, 0.29, TABLE_TOP_Z + 0.16)
     AREA_LO, AREA_HI = (0.60, -0.15), (1.00, 0.25)
     SERP_LO, SERP_HI = (0.62, -0.13), (0.98, 0.23)
+if args_cli.area == "large":  # far corners are 1.21 m from the base; the gripper reaches 1.26 m at travel height
+    MAP_LO, MAP_HI = (0.36, -0.54, TABLE_TOP_Z), (1.14, 0.54, TABLE_TOP_Z + 0.16)
+    AREA_LO, AREA_HI = (0.40, -0.50), (1.10, 0.50)
+    SERP_LO, SERP_HI = (0.42, -0.48), (1.08, 0.48)
 HOVER_Z = TABLE_TOP_Z + 0.14
 POKE_DEPTH = TABLE_TOP_Z - 0.01
 
@@ -123,7 +131,7 @@ def main():
 
             from rl.policy import ActorCritic
             from rl.touch_env import TouchEnv
-            rl_env = TouchEnv(1, 60, dev)
+            rl_env = TouchEnv(1, max(60, args_cli.budget), dev, lo=AREA_LO, hi=AREA_HI)
             rl_net = ActorCritic().to(dev)
             rl_net.load_state_dict(torch.load(_P(__file__).parent / args_cli.policy, map_location=dev))
             rl_net.eval()
@@ -172,6 +180,7 @@ def main():
                 normal = c["normal"].tolist()
             else:
                 px, py, height = x, y, 0.0
+                print(f"[WARN] poke {k + 1} felt nothing, not even the table (out of reach?), counted as empty")
             # edge = tilted force on a hit. Always logged; used only with --use_edges.
             edge = edge_direction(normal) if height > HIT_HEIGHT else None
             box.add(px, py, height, normal if args_cli.use_edges else None)
@@ -211,6 +220,9 @@ def main():
             bot.go_to(hover, MOVE_SPEED)
             bmap.mark_free_segment(p0, bot.tip_pos().clone(), PROBE_RADIUS)
             here_xy = (x, y)
+            first = next((r["poke"] for r in rows if r["height"] > HIT_HEIGHT), None)
+            if args_cli.stop_after_hit is not None and first and k + 1 >= first + args_cli.stop_after_hit:
+                break
 
         LOG_DIR.mkdir(exist_ok=True)
         name = args_cli.strategy + ("-nearest" if args_cli.strategy == "greedy" and args_cli.search == "nearest" else "")
@@ -219,7 +231,7 @@ def main():
             w = csv.DictWriter(fh, fieldnames=list(rows[0]))
             w.writeheader()
             w.writerows(rows)
-        print(f"[DONE] {args_cli.strategy}: final IoU {rows[-1]['iou']:.2f} after {budget} pokes, "
+        print(f"[DONE] {args_cli.strategy}: final IoU {rows[-1]['iou']:.2f} after {len(rows)} pokes, "
               f"{rows[-1]['sim_time_s']:.0f} s sim, {time.time() - wall0:.0f} s wall -> {out}")
 
         if args_cli.grasp:

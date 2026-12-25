@@ -104,6 +104,21 @@ Same 5 multi-cube tables, RL policy, 60 pokes each (headless):
 - The gripper runs use MuJoCo's elliptic friction cone with `impratio` 10. With the defaults, a held
   cube slipped 16 mm; now it slips about 0.5 mm.
 
+### How far away can it find a cube?
+
+`--area large` searches 70 x 100 cm, 4.4 times the training area, with the same policy. All four corners
+(up to 1.21 m from the base) were touched on the arm. One gripper run per row:
+
+| Cube at | Area | First touch | Sim time | Grasp |
+|---|---|---|---|---|
+| (0.80, 0.10), near middle | 40 x 40 cm | poke 2 | 13 s | ok |
+| (0.96, 0.21), corner of the area | 40 x 40 cm | poke 14 | 123 s | ok |
+| (1.06, 0.46), far corner | 70 x 100 cm | poke 59 | 558 s | ok |
+
+In the fast env, one cube at a random place in the large area: RL touches it after a median of 42 pokes
+(31 of 32 tables within 119 pokes), greedy after 50 (16 tables). The corner is a bad case for RL: greedy
+tries the farthest points first and gets there at poke 12.
+
 **Limits:** cubes are aligned with the table axes. Rotated cubes, other shapes and clearing a whole
 table are not done yet.
 
@@ -138,6 +153,8 @@ python explore.py --strategy greedy --visualizer rerun --cubes 0.67 -0.08 0.92 -
 python explore.py --strategy rl --visualizer rerun --cubes 0.67 -0.08 0.92 -0.04 0.82 0.17 --budget 60
 # search with the gripper, then grasp what was found
 python explore.py --strategy rl --budget 25 --grasp --visualizer rerun
+# far corner of the large area, stop 20 pokes after the first touch
+python explore.py --strategy rl --area large --budget 120 --stop_after_hit 20 --cube_xy 1.06 0.46 --grasp --visualizer rerun
 # train (~50 min) and compare with greedy
 python -m rl.train --iters 300 --name ppo_v1 && python -m rl.evaluate 96
 # benchmark (headless, ~35 min), then plot
