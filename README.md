@@ -8,10 +8,10 @@ Built in Isaac Lab 3.0 with the Newton (MuJoCo-Warp) physics backend.
 It follows on from my thesis, which used a blind serpentine sweep. The question here is how much
 smarter touch planning helps.
 
-![Greedy vs RL on the arm, same three-cube table](docs/greedy_vs_rl_m1.gif)
+![The arm finds three cubes by touch, then clears the table](docs/search_and_clear.gif)
 
-*Same table, 60 touches each, replayed from the arm-sim logs. Greedy never finds the top-left cube
-(IoU 0.54); the RL policy finds all three (IoU 0.77).*
+*One full run, sped up: 60 touches with the closed gripper (7 min of sim time), then the arm picks up all
+three cubes where it believes they are (77 s). The robot never gets the grey true positions.*
 
 ## Strategies
 
@@ -38,6 +38,11 @@ the nearest miss beyond it. With several objects, hits are first grouped into ob
 ![IoU vs pokes, cube near middle](logs/bench_iou_p.png)
 
 ## RL vs greedy (1-3 random cubes, 40 x 40 cm, 60 pokes)
+
+![Greedy vs RL on the arm, same three-cube table](docs/greedy_vs_rl_m1.gif)
+
+*Same table, 60 touches each, replayed from the arm-sim logs. Greedy never finds the top-left cube
+(IoU 0.54); the RL policy finds all three (IoU 0.77).*
 
 Greedy stalls with several objects: it keeps refining the cubes it has already found instead of
 exploring the rest of the table. RL learns that balance.
@@ -111,13 +116,13 @@ With `--clear` the arm picks up every object it found and puts it in a column ne
 | Test | Cubes in the drop slots |
 |---|---|
 | 5 multi-cube tables, starting from the logged gripper touches (`clear_test.py`) | **14 of 14** |
-| Full live run, search and clear, 3 cubes | **3 of 3** |
+| Full run, search and clear, 3 cubes (the GIF at the top) | **3 of 3** |
 
-In that live run the finger scraped down a cube's side wall and the contact point was placed on the wrong
+In an earlier full run the finger scraped down a cube's side wall and the contact point was placed on the wrong
 side of the fingertip. One cube was then counted as two, and the arm went back twice for a cube it had
 already moved. Two fixes, checked by replaying that run's log and tables m1 and m3 (9 of 9 cubes, no empty
-grasps): when torque and a strongly tilted force disagree about the side, the force decides; and boxes
-centred where an object was just lifted are dropped. The full live run has not been repeated since.
+grasps) and by the full run above: when torque and a strongly tilted force disagree about the side, the force decides; and boxes
+centred where an object was just lifted are dropped.
 
 ### How far away can it find a cube?
 
@@ -153,6 +158,7 @@ Touches near an edge can still be recorded up to about 8 mm off.
 | `grip_test.py`, `grip_lift.py` | Gripper checks: open/close, lifting a cube at a known position |
 | `bench.sh`, `bench_plot.py` | Benchmark over cube positions and plot |
 | `make_gif.py` | Greedy vs RL replay GIF from the logs (`python make_gif.py m1`) |
+| `recorder.py`, `make_run_gif.py` | Off-screen 3D recording of a run (`--record DIR`), and the GIF at the top |
 | `rl/touch_env.py` | Batched GPU touch env (contact model, 1-3 random cubes) |
 | `rl/policy.py`, `rl/train.py` | Fully-convolutional actor-critic, PPO |
 | `rl/evaluate.py` | Random / greedy / RL on the same tables |

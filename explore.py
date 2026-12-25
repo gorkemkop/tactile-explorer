@@ -41,6 +41,7 @@ parser.add_argument("--grasp", action="store_true",
                     help="After the search, pick up the best-known object at its ESTIMATED position (implies --tool gripper).")
 parser.add_argument("--clear", action="store_true",
                     help="After the search, pick up every object found and put it aside (implies --tool gripper).")
+parser.add_argument("--record", default=None, metavar="DIR", help="Save 3D frames of the run here (see recorder.py).")
 parser.add_argument("--keep_open", action="store_true", help="Keep the sim running at the end.")
 parser.add_argument("--no_window", action="store_true", help="With Rerun: don't open the desktop window.")
 add_launcher_args(parser)
@@ -91,6 +92,8 @@ def main():
             from jaw_gripper import JAW_JOINTS, TCP_Z, TIP_HALF
             from pick import clear_table, count_cleared, grasp_solver, grasp_target, pick
             grasp_solver(physics_cfg)
+        if args_cli.record:
+            physics_cfg.load_visual_shapes = True  # otherwise headless runs skip the arm's meshes
         sim = sim_utils.SimulationContext(sim_utils.SimulationCfg(
             dt=0.005, device=args_cli.device, physics=physics_cfg,
             visualizer_cfgs=rerun_cfgs(args_cli.visualizer, f"explore_{args_cli.strategy}.rrd", history=False)))
@@ -152,6 +155,10 @@ def main():
 
         here_xy = (AREA_LO[0], 0.1 if not args_cli.cubes else (AREA_LO[1] + AREA_HI[1]) / 2)
         bot.go_to((here_xy[0], here_xy[1], SAFE_Z), MOVE_SPEED)
+        rec = None
+        if args_cli.record:
+            from recorder import Recorder
+            rec = Recorder(bot, args_cli.record)
         rows, wall0, t0 = [], time.time(), bot.steps
         contacts = []
         for k in range(budget):
@@ -211,6 +218,8 @@ def main():
             print(f"[{k + 1:2d}/{budget}] poke ({x:.2f}, {y:.2f}) height {height * 100:4.1f} cm{' EDGE' if edge else '     '} | "
                   f"IoU {iou:.2f} | objects {n_obj} | sim {sim_t:5.1f} s")
 
+            if rec is not None:
+                rec.touch((px, py, TABLE_TOP_Z + height), height > HIT_HEIGHT)
             if rr is not None:
                 bmap.log_rerun(rr)
                 rr.log("belief/contacts", rr.Points3D(torch.stack(contacts).numpy(), radii=0.003, colors=[[20, 20, 20]]))
@@ -240,6 +249,8 @@ def main():
 
         boxes = [b for b in (box.boxes() if args_cli.cubes else [box]) if b.hits]
         touches = [(r["x"], r["y"], r["height"]) for r in rows]
+        if rec is not None:
+            rec.stage = "clear" if args_cli.clear else "grasp"
         if args_cli.clear:
             t1 = bot.steps
             moved = clear_table(bot, boxes, touches, TABLE_TOP_Z)
@@ -263,6 +274,8 @@ def main():
                 print(f"[GRASP] robot feels: {'HOLDING' if res['ok'] else 'FAILED (' + res['why'] + ')'}, weight {res['weight']:.2f} N, "
                       f"width {res['opening'] * 100:.1f} cm | truth: object rose {rise * 100:.1f} cm")
 
+        if rec is not None:
+            rec.close()
         if args_cli.keep_open:
             park = bot.tip_pos().clone()
             while sim.is_running():
