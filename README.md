@@ -104,6 +104,21 @@ Same 5 multi-cube tables, RL policy, 60 pokes each (headless):
 - The gripper runs use MuJoCo's elliptic friction cone with `impratio` 10. With the defaults, a held
   cube slipped 16 mm; now it slips about 0.5 mm.
 
+### Clearing the table
+
+With `--clear` the arm picks up every object it found and puts it in a column next to its base.
+
+| Test | Cubes in the drop slots |
+|---|---|
+| 5 multi-cube tables, starting from the logged gripper touches (`clear_test.py`) | **14 of 14** |
+| Full live run, search and clear, 3 cubes | **3 of 3** |
+
+In that live run the finger scraped down a cube's side wall and the contact point was placed on the wrong
+side of the fingertip. One cube was then counted as two, and the arm went back twice for a cube it had
+already moved. Two fixes, checked by replaying that run's log and tables m1 and m3 (9 of 9 cubes, no empty
+grasps): when torque and a strongly tilted force disagree about the side, the force decides; and boxes
+centred where an object was just lifted are dropped. The full live run has not been repeated since.
+
 ### How far away can it find a cube?
 
 `--area large` searches 70 x 100 cm, 4.4 times the training area, with the same policy. All four corners
@@ -119,8 +134,9 @@ In the fast env, one cube at a random place in the large area: RL touches it aft
 (31 of 32 tables within 119 pokes), greedy after 50 (16 tables). The corner is a bad case for RL: greedy
 tries the farthest points first and gets there at poke 12.
 
-**Limits:** cubes are aligned with the table axes. Rotated cubes, other shapes and clearing a whole
-table are not done yet.
+**Limits:** cubes are aligned with the table axes. Rotated cubes and other shapes
+are not done yet. Cubes closer together than about 6 cm are untested: the open fingers may hit the neighbour.
+Touches near an edge can still be recorded up to about 8 mm off.
 
 ## Files
 
@@ -130,9 +146,10 @@ table are not done yet.
 | `probe_robot.py` | Robot class: IK motion, F/T tare and gravity compensation, contact detection |
 | `belief_map.py` | 3D log-odds voxel belief map |
 | `strategies.py` | Serpentine, GP greedy, box and multi-box shape estimates |
-| `explore.py` | Main experiment (one run), optionally followed by a grasp |
+| `explore.py` | Main experiment (one run), optionally followed by a grasp or by clearing the table |
 | `jaw_gripper.py` | UR10e with a parallel-jaw gripper |
-| `pick.py` | Grasp and lift at a given position, success judged from wrist force and jaw opening |
+| `pick.py` | Grasp, lift and place, judged from wrist force and jaw opening; table clearing |
+| `clear_test.py` | Table clearing from logged touches, without repeating the search |
 | `grip_test.py`, `grip_lift.py` | Gripper checks: open/close, lifting a cube at a known position |
 | `bench.sh`, `bench_plot.py` | Benchmark over cube positions and plot |
 | `make_gif.py` | Greedy vs RL replay GIF from the logs (`python make_gif.py m1`) |
@@ -153,6 +170,8 @@ python explore.py --strategy greedy --visualizer rerun --cubes 0.67 -0.08 0.92 -
 python explore.py --strategy rl --visualizer rerun --cubes 0.67 -0.08 0.92 -0.04 0.82 0.17 --budget 60
 # search with the gripper, then grasp what was found
 python explore.py --strategy rl --budget 25 --grasp --visualizer rerun
+# search with the gripper, then clear the table
+python explore.py --strategy rl --budget 60 --cubes 0.67 -0.08 0.92 -0.04 0.82 0.17 --clear --visualizer rerun
 # far corner of the large area, stop 20 pokes after the first touch
 python explore.py --strategy rl --area large --budget 120 --stop_after_hit 20 --cube_xy 1.06 0.46 --grasp --visualizer rerun
 # train (~50 min) and compare with greedy

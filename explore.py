@@ -39,12 +39,16 @@ parser.add_argument("--tool", default="probe", choices=["probe", "gripper"],
                     help="gripper: touch with the closed parallel-jaw fingers instead of the probe.")
 parser.add_argument("--grasp", action="store_true",
                     help="After the search, pick up the best-known object at its ESTIMATED position (implies --tool gripper).")
+parser.add_argument("--clear", action="store_true",
+                    help="After the search, pick up every object found and put it aside (implies --tool gripper).")
 parser.add_argument("--keep_open", action="store_true", help="Keep the sim running at the end.")
 parser.add_argument("--no_window", action="store_true", help="With Rerun: don't open the desktop window.")
 add_launcher_args(parser)
 parser.set_defaults(visualizer=["newton_gl"])
 args_cli = parser.parse_args()
-if args_cli.grasp:
+if args_cli.grasp and args_cli.clear:
+    parser.error("--grasp picks one object, --clear picks all: choose one")
+if args_cli.grasp or args_cli.clear:
     args_cli.tool = "gripper"
 
 import csv
@@ -85,7 +89,7 @@ def main():
     with launch_simulation(cfg=PhysicsCfg(), launcher_args=args_cli) as physics_cfg:
         if args_cli.tool == "gripper":
             from jaw_gripper import JAW_JOINTS, TCP_Z, TIP_HALF
-            from pick import grasp_solver, pick
+            from pick import clear_table, count_cleared, grasp_solver, grasp_target, pick
             grasp_solver(physics_cfg)
         sim = sim_utils.SimulationContext(sim_utils.SimulationCfg(
             dt=0.005, device=args_cli.device, physics=physics_cfg,
@@ -234,23 +238,27 @@ def main():
         print(f"[DONE] {args_cli.strategy}: final IoU {rows[-1]['iou']:.2f} after {len(rows)} pokes, "
               f"{rows[-1]['sim_time_s']:.0f} s sim, {time.time() - wall0:.0f} s wall -> {out}")
 
+        boxes = [b for b in (box.boxes() if args_cli.cubes else [box]) if b.hits]
+        touches = [(r["x"], r["y"], r["height"]) for r in rows]
+        if args_cli.clear:
+            t1 = bot.steps
+            moved = clear_table(bot, boxes, touches, TABLE_TOP_Z)
+            real = count_cleared([scene["target" if i == 0 else f"target_{i}"] for i in range(len(cubes_xy))])
+            print(f"[CLEAR] robot feels: moved {moved} of {len(boxes)} found, {(bot.steps - t1) * bot.dt:.0f} s sim | "
+                  f"truth: {real} of {len(cubes_xy)} cubes in the drop slots")
         if args_cli.grasp:
-            boxes = [b for b in (box.boxes() if args_cli.cubes else [box]) if b.hits]
             if not boxes:
                 print("[GRASP] nothing found, nothing to pick")
             else:
-                (x0, x1), (y0, y1) = max(boxes, key=lambda b: len(b.hits)).bounds()
-                gx, gy = (x0 + x1) / 2, (y0 + y1) / 2
-                top = max(TABLE_TOP_Z + r["height"] for r in rows
-                          if r["height"] > HIT_HEIGHT and x0 <= r["x"] <= x1 and y0 <= r["y"] <= y1)
+                gx, gy, top, w, l = grasp_target(max(boxes, key=lambda b: len(b.hits)), touches)
                 # truth, for scoring only
                 ti = min(range(len(cubes_xy)), key=lambda i: (cubes_xy[i][0] - gx) ** 2 + (cubes_xy[i][1] - gy) ** 2)
                 obj = scene["target" if ti == 0 else f"target_{ti}"]
                 before = obj.data.root_pos_w.torch[0].clone()
                 err = ((before[0] - gx) ** 2 + (before[1] - gy) ** 2).sqrt().item()
-                print(f"[GRASP] estimated centre ({gx:.3f}, {gy:.3f}), size {(x1 - x0) * 100:.1f} x {(y1 - y0) * 100:.1f} cm, "
+                print(f"[GRASP] estimated centre ({gx:.3f}, {gy:.3f}), size {w * 100:.1f} x {l * 100:.1f} cm, "
                       f"centre error {err * 1000:.0f} mm")
-                res = pick(bot, gx, gy, top)
+                res = pick(bot, gx, gy, TABLE_TOP_Z + top)
                 rise = (obj.data.root_pos_w.torch[0] - before)[2].item()
                 print(f"[GRASP] robot feels: {'HOLDING' if res['ok'] else 'FAILED (' + res['why'] + ')'}, weight {res['weight']:.2f} N, "
                       f"width {res['opening'] * 100:.1f} cm | truth: object rose {rise * 100:.1f} cm")

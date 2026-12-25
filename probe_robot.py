@@ -16,6 +16,7 @@ from scene_cfg import PROBE_LENGTH, PROBE_RADIUS
 # ---- Tunable knobs -------------------------------------------------------------------------
 SETTLE_STEPS = 400        # 2 s: let the arm come to rest before taring
 TARE_STEPS = 200          # 1 s: average the resting reading
+WALL_PUSH = 0.5         # sideways share of the contact force above which a flat tip may be on a side wall (30 deg)
 SAFE_Z = 0.65             # tip height for travelling between touches [m]
 MOVE_SPEED = 0.15         # free-space speed [m/s]
 PROBE_SPEED = 0.02        # approach speed during a touch [m/s]
@@ -189,12 +190,21 @@ class Robot:
 
     def _pressure_point(self, f_world):
         """Where on the flat fingertip the push acts (world). A force F at p = (px, py, L) makes the
-        torque t = p x F about the flange, so two torque components give px and py."""
+        torque t = p x F about the flange, so two torque components give px and py.
+
+        A finger scraping down a side wall breaks the "on the tip face" assumption: the torque can then
+        point past one side of the tip while the force clearly pushes from the other. Believe the force."""
         f = quat_apply_inverse(self.flange_quat(), f_world.unsqueeze(0))[0]
         t = self.ft.data.torque.torch[0, self.ft_idx] - self.torque0
         L, (hx, hy) = self.tip_offset, self.flat_tip
-        px = ((L * f[0] - t[1]) / f[2]).clamp(-hx, hx)
-        py = ((L * f[1] + t[0]) / f[2]).clamp(-hy, hy)
+        tilt = -f / f.norm()  # push of the surface on the finger, flange frame
+        point = []
+        for raw, h, push in (((L * f[0] - t[1]) / f[2], hx, tilt[0]), ((L * f[1] + t[0]) / f[2], hy, tilt[1])):
+            p = raw.clamp(-h, h)
+            if raw.abs() > h and push.abs() > WALL_PUSH and raw * push > 0:  # pushed away from the empty side
+                p = -p
+            point.append(p)
+        px, py = point
         p = torch.stack([px, py, torch.full_like(px, L)]).unsqueeze(0)
         return (self.robot.data.body_pos_w.torch[:, self.ee] + quat_apply(self.flange_quat(), p))[0]
 
